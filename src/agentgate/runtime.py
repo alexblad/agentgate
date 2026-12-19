@@ -131,8 +131,15 @@ class AgentRuntime:
                 response_text = reply.content
                 break
 
+            # Persist a scrubbed copy of the model's tool calls in history.
+            scrubbed_calls = [
+                c.model_copy(update={"arguments": self.scrubber.scrub_value(c.arguments)})
+                for c in reply.tool_calls
+            ]
             assistant_msg = Message(
-                role="assistant", content=reply.content, tool_calls=reply.tool_calls
+                role="assistant",
+                content=self.scrubber.scrub(reply.content),
+                tool_calls=scrubbed_calls,
             )
             messages.append(assistant_msg)
             history.append(assistant_msg)
