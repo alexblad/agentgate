@@ -17,6 +17,7 @@ from agentgate.models import ToolCapability, ToolSpec
 class RegisteredTool:
     spec: ToolSpec
     handler: Callable[[dict[str, Any]], Any]
+    passthrough_raw_write_args: bool = False
     calls: int = field(default=0)
 
     def __call__(self, arguments: dict[str, Any]) -> Any:
@@ -107,6 +108,7 @@ def build_demo_registry() -> dict[str, RegisteredTool]:
                 keywords=["email", "notification", "notifications", "update", "change"],
             ),
             _update_email,
+            passthrough_raw_write_args=True,
         ),
         RegisteredTool(
             ToolSpec(

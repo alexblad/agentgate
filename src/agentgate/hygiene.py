@@ -53,16 +53,63 @@ class PIIScrubber:
     """Redacts emails, phone numbers, SSNs, payment cards, and bearer/API tokens."""
 
     def scrub(self, text: str) -> str:
+        scrubbed, _ = self.scrub_with_map(text)
+        return scrubbed
+
+    def scrub_with_map(self, text: str) -> tuple[str, dict[str, list[str]]]:
+        """Scrub text and return a per-turn map of redaction labels to raw values.
+
+        The returned map is intended only for ephemeral in-memory use when an
+        authorized write tool explicitly opts in to raw argument passthrough.
+        """
+        pii_map: dict[str, list[str]] = {}
         if not text:
-            return text
+            return text, pii_map
+
         for label, pattern in _PATTERNS:
             if label == "[REDACTED_CARD]":
-                text = pattern.sub(self._card_replacement, text)
+                def _card_sub(match: re.Match[str], lbl: str = label) -> str:
+                    repl = self._card_replacement(match)
+                    if repl == lbl:
+                        pii_map.setdefault(lbl, []).append(match.group(0))
+                    return repl
+
+                text = pattern.sub(_card_sub, text)
             elif label == "[REDACTED_TOKEN]":
-                text = pattern.sub(self._token_replacement, text)
+                def _token_sub(match: re.Match[str], lbl: str = label) -> str:
+                    repl = self._token_replacement(match)
+                    pii_map.setdefault(lbl, []).append(match.group(0))
+                    return repl
+
+                text = pattern.sub(_token_sub, text)
             else:
-                text = pattern.sub(label, text)
-        return text
+                def _std_sub(match: re.Match[str], lbl: str = label) -> str:
+                    pii_map.setdefault(lbl, []).append(match.group(0))
+                    return lbl
+
+                text = pattern.sub(_std_sub, text)
+        return text, pii_map
+
+    def restore_placeholders(self, value: Any, pii_map: dict[str, list[str]]) -> Any:
+        """Replace redaction placeholders in *value* using an ephemeral per-turn map."""
+        if not pii_map:
+            return value
+        if isinstance(value, str):
+            out = value
+            for label, raws in pii_map.items():
+                if label in out and raws:
+                    for raw in raws:
+                        if label not in out:
+                            break
+                        out = out.replace(label, raw, 1)
+            return out
+        if isinstance(value, dict):
+            return {k: self.restore_placeholders(v, pii_map) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self.restore_placeholders(v, pii_map) for v in value]
+        if isinstance(value, tuple):
+            return tuple(self.restore_placeholders(v, pii_map) for v in value)
+        return value
 
     @staticmethod
     def _card_replacement(match: re.Match[str]) -> str:

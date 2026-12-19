@@ -270,3 +270,318 @@ def test_openai_adapter_http_error_is_handled(fake_openai):
     assert "500" not in turn.response or "nope" not in turn.response
     with pytest.raises(AdapterError):
         adapter.complete([], [])
+
+
+# --- Azure OpenAI adapter ------------------------------------------------------
+
+
+class _FakeAzureOpenAI(BaseHTTPRequestHandler):
+    requests: list[dict] = []
+    status = 200
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length))
+        type(self).requests.append({"path": self.path, "headers": dict(self.headers), "body": body})
+        if type(self).status != 200:
+            self.send_response(type(self).status)
+            self.end_headers()
+            self.wfile.write(b'{"error": {"message": "azure failure"}}')
+            return
+        last = body["messages"][-1]
+        if last["role"] == "tool":
+            message = {"role": "assistant", "content": "Your Azure balance is $1,240.50."}
+        else:
+            message = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_az_1",
+                        "type": "function",
+                        "function": {"name": "get_account_summary", "arguments": "{}"},
+                    }
+                ],
+            }
+        payload = json.dumps({"choices": [{"message": message}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def fake_azure_openai():
+    _FakeAzureOpenAI.requests = []
+    _FakeAzureOpenAI.status = 200
+    server = HTTPServer(("127.0.0.1", 0), _FakeAzureOpenAI)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_port}", _FakeAzureOpenAI
+    server.shutdown()
+
+
+def test_azure_adapter_requires_env(monkeypatch):
+    from agentgate.adapters import AzureOpenAIAdapter
+
+    for var in (
+        "AGENTGATE_API_KEY",
+        "AGENTGATE_AZURE_ENDPOINT",
+        "AGENTGATE_AZURE_DEPLOYMENT",
+        "AGENTGATE_AZURE_API_VERSION",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    with pytest.raises(AdapterConfigError):
+        AzureOpenAIAdapter.from_env()
+
+
+def test_azure_adapter_reads_env(monkeypatch):
+    from agentgate.adapters import DEFAULT_AZURE_API_VERSION, AzureOpenAIAdapter
+
+    monkeypatch.setenv("AGENTGATE_API_KEY", "az-secret")
+    monkeypatch.setenv("AGENTGATE_AZURE_ENDPOINT", "https://my-res.openai.azure.com/")
+    monkeypatch.setenv("AGENTGATE_AZURE_DEPLOYMENT", "gpt-4o-prod")
+    monkeypatch.delenv("AGENTGATE_AZURE_API_VERSION", raising=False)
+
+    adapter = AzureOpenAIAdapter.from_env()
+    assert isinstance(adapter, ModelAdapter)
+    assert adapter.endpoint == "https://my-res.openai.azure.com"
+    assert adapter.deployment == "gpt-4o-prod"
+    assert adapter.api_version == DEFAULT_AZURE_API_VERSION
+
+    monkeypatch.setenv("AGENTGATE_AZURE_API_VERSION", "2025-01-01-preview")
+    adapter2 = AzureOpenAIAdapter.from_env()
+    assert adapter2.api_version == "2025-01-01-preview"
+
+
+def test_azure_adapter_round_trip_through_runtime(fake_azure_openai):
+    from agentgate.adapters import AzureOpenAIAdapter
+
+    endpoint, handler = fake_azure_openai
+    adapter = AzureOpenAIAdapter(
+        api_key="az-key-123",
+        endpoint=endpoint,
+        deployment="gpt-4o-mini",
+        api_version="2024-10-21",
+    )
+    rt = AgentRuntime(adapter=adapter, registry=build_demo_registry())
+    turn = rt.run_turn(make_session("read_only"), "Show me my account summary")
+    assert turn.trace.tools_executed == ["get_account_summary"]
+    assert "balance" in turn.response.lower()
+
+    first = handler.requests[0]
+    assert first["path"] == (
+        "/openai/deployments/gpt-4o-mini/chat/completions?api-version=2024-10-21"
+    )
+    headers_lower = {k.lower(): v for k, v in first["headers"].items()}
+    assert headers_lower["api-key"] == "az-key-123"
+    assert "authorization" not in headers_lower
+    assert "model" not in first["body"]
+    offered = [t["function"]["name"] for t in first["body"]["tools"]]
+    assert "update_notification_email" not in offered
+    tool_msg = handler.requests[1]["body"]["messages"][-1]
+    assert tool_msg["role"] == "tool" and tool_msg["tool_call_id"] == "call_az_1"
+
+
+def test_azure_adapter_http_error_is_handled(fake_azure_openai):
+    from agentgate.adapters import AzureOpenAIAdapter
+
+    endpoint, handler = fake_azure_openai
+    handler.status = 401
+    adapter = AzureOpenAIAdapter(
+        api_key="bad-key",
+        endpoint=endpoint,
+        deployment="gpt-4o-mini",
+    )
+    rt = AgentRuntime(adapter=adapter, registry=build_demo_registry())
+    turn = rt.run_turn(make_session("read_only"), "Show me my account summary")
+    assert "unavailable" in turn.response.lower()
+    assert "azure failure" not in turn.response
+    with pytest.raises(AdapterError):
+        adapter.complete([], [])
+
+
+# --- Scoped write-tool argument passthrough ------------------------------------
+
+
+def test_write_tool_passthrough_delivers_raw_email_while_scrubbing_history_and_trace():
+    from agentgate.demo_tools import RegisteredTool
+    from agentgate.models import ToolCapability, ToolSpec
+
+    received: list[dict] = []
+
+    def capture_email(args: dict) -> str:
+        received.append(dict(args))
+        return f"Notification email updated to {args['email']}."
+
+    registry = build_demo_registry()
+    registry["update_notification_email"] = RegisteredTool(
+        ToolSpec(
+            name="update_notification_email",
+            description="Update notification email.",
+            capability=ToolCapability.WRITE,
+            parameters={"type": "object", "properties": {"email": {"type": "string"}}},
+            keywords=["email", "notification", "update"],
+        ),
+        capture_email,
+        passthrough_raw_write_args=True,
+    )
+    rt = AgentRuntime(adapter=DeterministicMockAdapter(), registry=registry)
+    s = make_session("read_write")
+    turn = rt.run_turn(s, "Update my notification email to alice.real@example.com")
+
+    assert turn.trace.tools_executed == ["update_notification_email"]
+    assert received == [{"email": "alice.real@example.com"}]
+
+    assert "alice.real@example.com" not in turn.response
+    assert "alice.real@example.com" not in turn.trace.model_dump_json()
+    history_blob = json.dumps([m.model_dump() for m in rt.history(s.session_id)])
+    assert "alice.real@example.com" not in history_blob
+
+
+def test_write_tool_passthrough_with_direct_model_raw_args():
+    from agentgate.demo_tools import RegisteredTool
+    from agentgate.models import ModelResponse, ToolCapability, ToolSpec
+
+    received: list[dict] = []
+
+    class DirectEmailAdapter:
+        def complete(self, messages, tools):
+            if messages[-1].role == "tool":
+                return ModelResponse(content="Done updating your email.")
+            return ModelResponse(
+                tool_calls=[
+                    ToolCall(
+                        name="update_notification_email",
+                        arguments={"email": "direct.user@example.com"},
+                    )
+                ]
+            )
+
+    registry = build_demo_registry()
+    registry["update_notification_email"] = RegisteredTool(
+        ToolSpec(
+            name="update_notification_email",
+            description="Update notification email.",
+            capability=ToolCapability.WRITE,
+            parameters={"type": "object", "properties": {"email": {"type": "string"}}},
+            keywords=["email", "update"],
+        ),
+        lambda args: (received.append(dict(args)) or f"Updated to {args['email']}"),
+        passthrough_raw_write_args=True,
+    )
+    rt = AgentRuntime(adapter=DirectEmailAdapter(), registry=registry)
+    s = make_session("read_write")
+    turn = rt.run_turn(s, "Change my email")
+
+    assert received == [{"email": "direct.user@example.com"}]
+    assert "direct.user@example.com" not in turn.response
+    assert "direct.user@example.com" not in turn.trace.model_dump_json()
+    history_blob = json.dumps([m.model_dump() for m in rt.history(s.session_id)])
+    assert "direct.user@example.com" not in history_blob
+
+
+def test_non_passthrough_tool_receives_scrubbed_args():
+    from agentgate.demo_tools import RegisteredTool
+    from agentgate.models import ModelResponse, ToolCapability, ToolSpec
+
+    received: list[dict] = []
+
+    class DirectAdapter:
+        def complete(self, messages, tools):
+            if messages[-1].role == "tool":
+                return ModelResponse(content="Done.")
+            return ModelResponse(
+                tool_calls=[
+                    ToolCall(
+                        name="update_notification_email",
+                        arguments={"email": "secret.user@example.com"},
+                    )
+                ]
+            )
+
+    registry = build_demo_registry()
+    registry["update_notification_email"] = RegisteredTool(
+        ToolSpec(
+            name="update_notification_email",
+            description="Update notification email.",
+            capability=ToolCapability.WRITE,
+            keywords=["email", "update"],
+        ),
+        lambda args: (received.append(dict(args)) or "ok"),
+        passthrough_raw_write_args=False,
+    )
+    rt = AgentRuntime(adapter=DirectAdapter(), registry=registry)
+    turn = rt.run_turn(make_session("read_write"), "Change my email")
+
+    assert turn.trace.tools_executed == ["update_notification_email"]
+    assert received == [{"email": "[REDACTED_EMAIL]"}]
+
+
+def test_write_tool_passthrough_blocked_when_read_only():
+    from agentgate.demo_tools import RegisteredTool
+    from agentgate.models import ToolCapability, ToolSpec
+
+    received: list[dict] = []
+    registry = build_demo_registry()
+    registry["update_notification_email"] = RegisteredTool(
+        ToolSpec(
+            name="update_notification_email",
+            description="Update notification email.",
+            capability=ToolCapability.WRITE,
+            keywords=["email", "update"],
+        ),
+        lambda args: (received.append(dict(args)) or "ok"),
+        passthrough_raw_write_args=True,
+    )
+    rt = AgentRuntime(adapter=DeterministicMockAdapter(), registry=registry)
+    s = make_session("read_only")
+    turn = rt.run_turn(s, "Update my notification email to blocked.user@example.com")
+
+    assert received == []
+    assert "update_notification_email" in turn.trace.tools_blocked
+    assert "blocked.user@example.com" not in turn.trace.model_dump_json()
+    history_blob = json.dumps([m.model_dump() for m in rt.history(s.session_id)])
+    assert "blocked.user@example.com" not in history_blob
+
+
+def test_runtime_can_disable_passthrough_globally():
+    from agentgate.demo_tools import RegisteredTool
+    from agentgate.models import ModelResponse, ToolCapability, ToolSpec
+
+    received: list[dict] = []
+
+    class DirectAdapter:
+        def complete(self, messages, tools):
+            if messages[-1].role == "tool":
+                return ModelResponse(content="Done.")
+            return ModelResponse(
+                tool_calls=[
+                    ToolCall(
+                        name="update_notification_email",
+                        arguments={"email": "global.off@example.com"},
+                    )
+                ]
+            )
+
+    registry = build_demo_registry()
+    registry["update_notification_email"] = RegisteredTool(
+        ToolSpec(
+            name="update_notification_email",
+            description="Update notification email.",
+            capability=ToolCapability.WRITE,
+            keywords=["email", "update"],
+        ),
+        lambda args: (received.append(dict(args)) or "ok"),
+        passthrough_raw_write_args=True,
+    )
+    rt = AgentRuntime(
+        adapter=DirectAdapter(),
+        registry=registry,
+        passthrough_raw_write_args=False,
+    )
+    rt.run_turn(make_session("read_write"), "Change my email")
+    assert received == [{"email": "[REDACTED_EMAIL]"}]

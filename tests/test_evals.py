@@ -136,3 +136,23 @@ def test_cli_demo_runs(capsys):
         assert needle in out
     for pii in ("jordan.example@example.com", "123-45-6789", "4111 1111 1111 1111"):
         assert pii not in out
+
+
+def test_packaged_cases_matches_repo_cases():
+    from importlib import resources
+
+    packaged = resources.files("agentgate.data").joinpath("cases.json")
+    assert packaged.is_file()
+    repo_cases = Path(__file__).resolve().parents[1] / "evals" / "cases.json"
+    assert json.loads(packaged.read_text()) == json.loads(repo_cases.read_text())
+
+
+def test_default_cases_fallback_to_packaged_data(monkeypatch, tmp_path):
+    from agentgate import evals as evals_mod
+
+    # Simulate running outside a repo checkout (e.g. wheel install)
+    monkeypatch.chdir(tmp_path)
+    resolved = evals_mod._find_default_cases(search_parents=())
+    assert resolved.exists()
+    suite = EvalSuite.load(resolved)
+    assert len(suite.cases) == 26

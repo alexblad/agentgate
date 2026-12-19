@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Mapping
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -12,7 +13,15 @@ from agentgate.adapters import AdapterError, DeterministicMockAdapter, ModelAdap
 from agentgate.context import ContextCompactor
 from agentgate.demo_tools import RegisteredTool, build_demo_registry
 from agentgate.hygiene import PIIScrubber, safe_execute_tool
-from agentgate.models import Message, PolicyDecision, Session, ToolError, ToolResult, TurnTrace
+from agentgate.models import (
+    Message,
+    PolicyDecision,
+    Session,
+    ToolCapability,
+    ToolError,
+    ToolResult,
+    TurnTrace,
+)
 from agentgate.policy import PolicyEngine
 
 SYSTEM_PROMPT = (
@@ -45,6 +54,7 @@ class AgentRuntime:
         compactor: ContextCompactor | None = None,
         max_tool_steps: int = 4,
         system_prompt: str = SYSTEM_PROMPT,
+        passthrough_raw_write_args: bool = True,
     ) -> None:
         self.adapter: ModelAdapter = adapter or DeterministicMockAdapter()
         self.registry: dict[str, RegisteredTool] = dict(registry or build_demo_registry())
@@ -53,6 +63,7 @@ class AgentRuntime:
         self.compactor = compactor or ContextCompactor(self.policy)
         self.max_tool_steps = max_tool_steps
         self.system_prompt = system_prompt
+        self.passthrough_raw_write_args = passthrough_raw_write_args
         self._history: dict[str, list[Message]] = {}
         self._traces: dict[str, list[TurnTrace]] = {}
 
@@ -75,7 +86,8 @@ class AgentRuntime:
         sid = session.session_id
         history = self._history.setdefault(sid, [])
         trace = TurnTrace(session_id=sid, turn_index=len(self._traces.get(sid, [])))
-        trace.user_input = self.scrubber.scrub(user_input)
+        clean_input, turn_pii_map = self.scrubber.scrub_with_map(user_input)
+        trace.user_input = clean_input
 
         def finish(response: str) -> TurnResult:
             trace.response = self.scrubber.scrub(response)
@@ -92,7 +104,6 @@ class AgentRuntime:
             return finish(_REJECTION_MESSAGES[decision.code])
 
         # 2. PII scrub (input already scrubbed into the trace; use scrubbed text everywhere)
-        clean_input = trace.user_input
         trace.events.append("input_scrubbed")
 
         # 3. out-of-scope check
@@ -146,7 +157,9 @@ class AgentRuntime:
 
             for call in reply.tool_calls:
                 trace.tools_requested.append(call.name)
-                result = self._execute(session, call.name, call.arguments, trace)
+                result = self._execute(
+                    session, call.name, call.arguments, trace, turn_pii_map=turn_pii_map
+                )
                 tool_msg = Message(
                     role="tool",
                     name=call.name,
@@ -163,7 +176,13 @@ class AgentRuntime:
 
     # -- tool execution --------------------------------------------------------
     def _execute(
-        self, session: Session, name: str, arguments: dict, trace: TurnTrace
+        self,
+        session: Session,
+        name: str,
+        arguments: dict[str, Any],
+        trace: TurnTrace,
+        *,
+        turn_pii_map: dict[str, list[str]] | None = None,
     ) -> ToolResult:
         specs = {n: t.spec for n, t in self.registry.items()}
         decision: PolicyDecision = self.policy.check_tool_name(session, name, specs)
@@ -177,7 +196,17 @@ class AgentRuntime:
             return result
 
         tool = self.registry[name]
-        result = safe_execute_tool(name, lambda: tool(arguments), scrubber=self.scrubber)
+        allow_raw = (
+            self.passthrough_raw_write_args
+            and tool.passthrough_raw_write_args
+            and tool.spec.capability == ToolCapability.WRITE
+        )
+        if allow_raw:
+            exec_args = self.scrubber.restore_placeholders(arguments, turn_pii_map or {})
+        else:
+            exec_args = self.scrubber.scrub_value(arguments)
+
+        result = safe_execute_tool(name, lambda: tool(exec_args), scrubber=self.scrubber)
         result.policy = decision
         if result.ok:
             trace.tools_executed.append(name)

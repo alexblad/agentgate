@@ -15,13 +15,20 @@ from agentgate.models import Message, Session, TurnTrace
 from agentgate.runtime import AgentRuntime, TurnResult
 
 
-def _find_default_cases() -> Path:
+def _find_default_cases(search_parents: tuple[Path, ...] | None = None) -> Path:
     here = Path(__file__).resolve()
-    for parent in here.parents:
+    parents = here.parents if search_parents is None else search_parents
+    for parent in parents:
         candidate = parent / "evals" / "cases.json"
         if candidate.exists():
             return candidate
-    return Path.cwd() / "evals" / "cases.json"
+    cwd_candidate = Path.cwd() / "evals" / "cases.json"
+    if cwd_candidate.exists():
+        return cwd_candidate
+    packaged = here.parent / "data" / "cases.json"
+    if packaged.exists():
+        return packaged
+    return cwd_candidate
 
 
 DEFAULT_CASES_PATH = _find_default_cases()
