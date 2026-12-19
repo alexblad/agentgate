@@ -149,4 +149,4 @@ uv run agentgate eval --strict
 
 ## License
 
-No license file is included yet.
+MIT License. See [LICENSE](LICENSE).
